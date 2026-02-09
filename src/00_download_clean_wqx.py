@@ -94,11 +94,11 @@ df["CharacteristicName"] = df["CharacteristicName"].replace(rename_map)
 # 7️⃣ Basic unit normalization
 # -----------------------------
 # Convert µS/cm to mS/cm if necessary
-df.loc[
+cond_mask = (
     (df["CharacteristicName"] == "Conductivity") &
-    (df["ResultMeasure.MeasureUnitCode"].isin(["uS/cm","µS/cm"])),
-    "ResultMeasureValue"
-] = df["ResultMeasureValue"] / 1000
+    (df["ResultMeasure.MeasureUnitCode"].isin(["uS/cm", "µS/cm"]))
+)
+df.loc[cond_mask, "ResultMeasureValue"] = df.loc[cond_mask, "ResultMeasureValue"] / 1000
 
 df["ResultMeasure.MeasureUnitCode"] = df["ResultMeasure.MeasureUnitCode"].str.replace("mg/l", "mg/L", case=False)
 

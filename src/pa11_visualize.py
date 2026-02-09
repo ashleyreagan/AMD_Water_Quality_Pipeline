@@ -3,7 +3,6 @@ import pandas as pd
 import folium
 from folium.plugins import MarkerCluster
 from keplergl import KeplerGl
-import orjson
 import warnings
 import numpy as np
 import time

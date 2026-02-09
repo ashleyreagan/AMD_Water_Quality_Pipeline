@@ -1,8 +1,14 @@
 #!/usr/bin/env python3
 """
-AMD Feature Engineering – v1.2 (fault-tolerant)
+AMD Feature Engineering – v2.0 (vectorized, fault-tolerant)
 Generates per-site AMD features for ML from the AMD-subset CSV.
 Handles malformed CSV rows, coerces numerics, and drops sentinel outliers.
+
+v2.0 changes:
+  - Replaced nested Python loops with vectorized pivot/agg operations
+  - Fixed divide-by-zero producing inf (now returns NaN)
+  - Removed unused safe_div; replaced with safe_ratio
+  - Vectorized trend computation via grouped apply
 """
 
 import pandas as pd
@@ -39,6 +45,21 @@ def safe_read_csv(path: str) -> pd.DataFrame:
     )
     return df
 
+
+def safe_ratio(numerator: pd.Series, denominator: pd.Series) -> pd.Series:
+    """Divide two Series, returning NaN where denominator is zero or null."""
+    result = numerator / denominator
+    result = result.replace([np.inf, -np.inf], np.nan)
+    return result
+
+
+def _compute_trend(group):
+    """Compute linear trend slope for a site×parameter group. Returns NaN if < 3 years."""
+    if group["Year"].nunique() <= 2:
+        return np.nan
+    return linregress(group["Year"], group["ResultMeasureValue"]).slope
+
+
 def build_features(input_path: str):
     print(f"\n🧠 Building ML feature matrix from {os.path.basename(input_path)} …")
 
@@ -67,44 +88,61 @@ def build_features(input_path: str):
           .reset_index()
     )
 
-    features = []
-    for site, g_site in grouped.groupby("MonitoringLocationIdentifier"):
-        site_feats = {"MonitoringLocationIdentifier": site}
+    # --- Vectorized stats (replaces nested Python loop) ---
+    stats = (
+        grouped.groupby(["MonitoringLocationIdentifier", "CharacteristicName"])["ResultMeasureValue"]
+        .agg(["mean", "median", "std", "min", "max"])
+        .reset_index()
+    )
+    # ddof=0 to match original behavior
+    stats_ddof0 = (
+        grouped.groupby(["MonitoringLocationIdentifier", "CharacteristicName"])["ResultMeasureValue"]
+        .agg(std0=lambda x: x.std(ddof=0))
+        .reset_index()
+    )
+    stats = stats.merge(stats_ddof0, on=["MonitoringLocationIdentifier", "CharacteristicName"])
+    stats.drop(columns=["std"], inplace=True)
+    stats.rename(columns={"std0": "std"}, inplace=True)
 
-        for param, g_param in g_site.groupby("CharacteristicName"):
-            vals = g_param["ResultMeasureValue"].astype(float)
-            years = g_param["Year"].astype(int)
+    n_years = (
+        grouped.groupby(["MonitoringLocationIdentifier", "CharacteristicName"])["Year"]
+        .nunique()
+        .reset_index()
+        .rename(columns={"Year": "n_years"})
+    )
+    stats = stats.merge(n_years, on=["MonitoringLocationIdentifier", "CharacteristicName"])
 
-            # Basic stats
-            site_feats[f"{param}_mean"]   = vals.mean()
-            site_feats[f"{param}_median"] = vals.median()
-            site_feats[f"{param}_std"]    = vals.std(ddof=0)
-            site_feats[f"{param}_min"]    = vals.min()
-            site_feats[f"{param}_max"]    = vals.max()
-            site_feats[f"{param}_n_years"] = years.nunique()
+    # --- Vectorized trend computation ---
+    trends = (
+        grouped.groupby(["MonitoringLocationIdentifier", "CharacteristicName"])
+        .apply(_compute_trend, include_groups=False)
+        .reset_index()
+        .rename(columns={0: "trend"})
+    )
+    stats = stats.merge(trends, on=["MonitoringLocationIdentifier", "CharacteristicName"])
 
-            # Trend (only if we have > 2 distinct years)
-            if site_feats[f"{param}_n_years"] > 2:
-                slope, _, _, _, _ = linregress(years, vals)
-                site_feats[f"{param}_trend"] = slope
-            else:
-                site_feats[f"{param}_trend"] = np.nan
+    # --- Pivot from long to wide (one row per site, columns = param_stat) ---
+    stat_names = ["mean", "median", "std", "min", "max", "n_years", "trend"]
+    pivot_parts = []
+    for stat_name in stat_names:
+        part = stats.pivot(
+            index="MonitoringLocationIdentifier",
+            columns="CharacteristicName",
+            values=stat_name
+        )
+        part.columns = [f"{col}_{stat_name}" for col in part.columns]
+        pivot_parts.append(part)
 
-        features.append(site_feats)
+    feat_df = pd.concat(pivot_parts, axis=1).reset_index()
 
-    feat_df = pd.DataFrame(features)
-
-    # Derived ratios (guard against divide-by-zero)
-    def safe_div(a, b):
-        return np.where((b is None) or (b == 0), np.nan, a / b)
-
-    if "Iron_mean" in feat_df and "Manganese_mean" in feat_df:
-        feat_df["Fe_Mn_ratio"] = feat_df["Iron_mean"] / feat_df["Manganese_mean"]
+    # --- Derived ratios (safe: returns NaN instead of inf) ---
+    if "Iron_mean" in feat_df.columns and "Manganese_mean" in feat_df.columns:
+        feat_df["Fe_Mn_ratio"] = safe_ratio(feat_df["Iron_mean"], feat_df["Manganese_mean"])
     else:
         feat_df["Fe_Mn_ratio"] = np.nan
 
-    if "Iron_mean" in feat_df and "Sulfate_mean" in feat_df:
-        feat_df["Fe_Sulfate_ratio"] = feat_df["Iron_mean"] / feat_df["Sulfate_mean"]
+    if "Iron_mean" in feat_df.columns and "Sulfate_mean" in feat_df.columns:
+        feat_df["Fe_Sulfate_ratio"] = safe_ratio(feat_df["Iron_mean"], feat_df["Sulfate_mean"])
     else:
         feat_df["Fe_Sulfate_ratio"] = np.nan
 
@@ -116,7 +154,7 @@ def build_features(input_path: str):
 
     # Output path mirrors input, replacing suffix
     out_path = os.path.splitext(input_path)[0].replace("_AMDsubset", "_AMD_features.csv")
-    # If input wasn’t the AMDsubset name, default next to input filename
+    # If input wasn't the AMDsubset name, default next to input filename
     if out_path == os.path.splitext(input_path)[0]:
         out_path = os.path.splitext(input_path)[0] + "_AMD_features.csv"
 

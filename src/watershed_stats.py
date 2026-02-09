@@ -132,26 +132,34 @@ def build_map(show_layers, simplify_tol=0.001, max_features=5000):
             },
         ).add_to(m)
 
-    # WQP Layers
+    # WQP Layers (vectorized GeoJson instead of row-by-row iterrows)
     chem_layers = load_wqp_points()
     for chem_name, (gdf, color) in chem_layers.items():
         if chem_name not in show_layers or not show_layers[chem_name]:
             continue
-        group = folium.FeatureGroup(name=f"{chem_name.title()} samples")
-        for _, row in gdf.iterrows():
-            lat, lon = row.geometry.y, row.geometry.x
-            popup = "<br>".join(
-                f"{c}: {row[c]}" for c in row.index if c not in ["geometry"]
-            )[:800]
-            folium.CircleMarker(
-                location=[lat, lon],
+
+        # Convert datetime columns to strings for JSON serialization
+        for col in gdf.columns:
+            if pd.api.types.is_datetime64_any_dtype(gdf[col]):
+                gdf[col] = gdf[col].astype(str)
+
+        tooltip_fields = [c for c in gdf.columns if c != gdf.geometry.name][:5]
+        folium.GeoJson(
+            gdf,
+            name=f"{chem_name.title()} samples",
+            tooltip=folium.GeoJsonTooltip(fields=tooltip_fields) if tooltip_fields else None,
+            marker=folium.CircleMarker(
                 radius=4,
-                color=color,
                 fill=True,
                 fill_opacity=0.7,
-                popup=folium.Popup(popup, max_width=300),
-            ).add_to(group)
-        group.add_to(m)
+            ),
+            style_function=lambda x, c=color: {
+                "color": c,
+                "fillColor": c,
+                "weight": 1,
+                "fillOpacity": 0.7,
+            },
+        ).add_to(m)
 
     folium.LayerControl().add_to(m)
     return m
